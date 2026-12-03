@@ -35,7 +35,8 @@ Project-specific domain modules: `map-queries`, `markers`, `tags`, `comments`, `
 
 Key flow in `map-queries`:
 - `MapQueriesService` holds a LangChain `RunnableSequence` (prompt → `ChatGoogleGenerativeAI`, provided by `gemini.provider.ts`) that emits a single-line Overpass QL query. The prompt enforces a strict format with `around:radius,lat,lon`.
-- `fetchOverpassData` calls `overpass-api.de` directly via `fetch`, then `enrichOverpassElements` resolves coordinates for ways/relations by fetching their first node (`fetchOsmElement`).
+- `fetchOverpassData` calls Overpass via `overpassFetch` (retries 429/502/503/504 and non-JSON 200s, alternating `overpass-api.de` and `overpass.openstreetmap.fr`; a descriptive `User-Agent` is required or Overpass returns 406). It forces `out center;` so ways/relations carry coordinates in the same response; `enrichOverpassElementsBatch` (node/way lookups) is only a fallback for elements without a center.
+- The LLM is never given coordinates: it writes `LAT,LON` and `normalizeOverpassQuery` rewrites every `(around:R,…)` clause with the real lat/lon.
 - Controller endpoints beyond CRUD: `ai/generate-overpass-query`, `ai/generate-and-fetch-overpass-query`, `create-from-osm`, `around-point`.
 - Config: `map-query.config.ts` requires `AI_API_KEY` and `AI_MODEL_NAME` (validated at boot; default model `gemini-2.5-flash`).
 

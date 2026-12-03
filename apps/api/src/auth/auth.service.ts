@@ -221,7 +221,7 @@ export class AuthService {
           {
             infer: true,
           },
-        ),
+        ) as StringValue,
       },
     );
 
@@ -339,9 +339,9 @@ export class AuthService {
       {
         infer: true,
       },
-    );
+    ) as StringValue;
 
-    const tokenExpires = Date.now() + ms(tokenExpiresIn as StringValue);
+    const tokenExpires = Date.now() + ms(tokenExpiresIn);
 
     const hash = await this.jwtService.signAsync(
       {
@@ -493,7 +493,7 @@ export class AuthService {
             {
               infer: true,
             },
-          ),
+          ) as StringValue,
         },
       );
 
@@ -576,9 +576,9 @@ export class AuthService {
       {
         infer: true,
       },
-    );
+    ) as StringValue;
 
-    const tokenExpires = Date.now() + ms(tokenExpiresIn as StringValue);
+    const tokenExpires = Date.now() + ms(tokenExpiresIn);
 
     const [token, refreshToken] = await Promise.all([
       await this.jwtService.signAsync(
@@ -608,7 +608,7 @@ export class AuthService {
             {
               infer: true,
             },
-          ),
+          ) as StringValue,
         },
       ),
     ]);

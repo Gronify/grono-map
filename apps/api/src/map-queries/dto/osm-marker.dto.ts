@@ -31,10 +31,17 @@ export type OverpassApiMapResponse = {
   elements: OsmElement[];
 };
 
+export interface OsmCenter {
+  lat: number;
+  lon: number;
+}
+
 interface OsmBaseApi {
   type: 'node' | 'way' | 'relation';
   id: number;
   tags: OsmElementTags;
+  /** Present for ways/relations when the query uses `out center;`. */
+  center?: OsmCenter;
 }
 
 export interface OsmNodeApi extends OsmBaseApi {

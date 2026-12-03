@@ -54,7 +54,7 @@ export class MapQueriesService {
         - Always include all element types: node, way, and relation.
         - You are NOT given coordinates. Write the literal words LAT and LON in their place; they are substituted afterwards. Never invent or write numeric coordinates.
         - When several values of one key are needed, prefer a regex filter: ["amenity"~"atm|waste_basket"].
-        - Strictly follow this format:[out:json];(node["key"="value"](around:radius,LAT,LON);way["key"="value"](around:radius,LAT,LON);relation["key"="value"](around:radius,LAT,LON););out;
+        - Strictly follow this format:[out:json];(node["key"="value"](around:radius,LAT,LON);way["key"="value"](around:radius,LAT,LON);relation["key"="value"](around:radius,LAT,LON););out center;
         - No extra whitespace. No newlines. Return only the Overpass QL query.
         `,
       ],
@@ -344,9 +344,13 @@ export class MapQueriesService {
       : new Error('Overpass request failed');
   }
 
-  async fetchOverpassData(
-    overpassQuery: string,
-  ): Promise<OverpassApiMapResponse> {
+  /** Rewrites a trailing `out;` / `out body;` to `out center;` (idempotent). */
+  private withCenterOutput(query: string): string {
+    return query.replace(/;\s*out(?:\s+body)?\s*;\s*$/i, ';out center;');
+  }
+
+  async fetchOverpassData(rawQuery: string): Promise<OverpassApiMapResponse> {
+    const overpassQuery = this.withCenterOutput(rawQuery.trim());
     const url =
       'https://overpass-api.de/api/interpreter?data=' +
       encodeURIComponent(overpassQuery);
@@ -382,9 +386,34 @@ export class MapQueriesService {
         `fetchOverpassData raw elements count=${data.elements?.length ?? 0}`,
       );
 
-      const enrichedElements = await this.enrichOverpassElementsBatch(
-        data.elements,
-      );
+      // `out center;` gives ways/relations a center in the same response, so
+      // no extra Overpass round trips are needed. Anything still without
+      // coordinates falls back to the (slow) node-lookup batch.
+      const resolved: OsmElement[] = [];
+      const missing: OsmElementApi[] = [];
+      for (const el of data.elements) {
+        const point = el.type === 'node' ? el : el.center;
+        if (point && Number.isFinite(point.lat) && Number.isFinite(point.lon)) {
+          resolved.push({
+            ...el,
+            latitude: point.lat,
+            longitude: point.lon,
+          } as OsmElement);
+        } else {
+          missing.push(el);
+        }
+      }
+      if (missing.length > 0) {
+        this.logger.warn(
+          `fetchOverpassData: ${missing.length} elements without center, using fallback lookup`,
+        );
+      }
+      const enrichedElements = [
+        ...resolved,
+        ...(missing.length
+          ? await this.enrichOverpassElementsBatch(missing)
+          : []),
+      ];
       this.logger.debug(
         `fetchOverpassData enriched elements count=${enrichedElements.length}`,
       );
