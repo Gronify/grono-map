@@ -52,15 +52,15 @@ export class MapQueriesService {
             - If user wants to buy food or drinks or etc, include "supermarket", "convenience", "kiosk" or etc
             - If user wants to relax or be in nature, include "park", "forest", "natural" or etc
         - Always include all element types: node, way, and relation.
-        - Strictly follow this format:[out:json];(node["key"="value"](around:radius,lat,lon);way["key"="value"](around:radius,lat,lon);relation["key"="value"](around:radius,lat,lon););out;
+        - You are NOT given coordinates. Write the literal words LAT and LON in their place; they are substituted afterwards. Never invent or write numeric coordinates.
+        - When several values of one key are needed, prefer a regex filter: ["amenity"~"atm|waste_basket"].
+        - Strictly follow this format:[out:json];(node["key"="value"](around:radius,LAT,LON);way["key"="value"](around:radius,LAT,LON);relation["key"="value"](around:radius,LAT,LON););out;
         - No extra whitespace. No newlines. Return only the Overpass QL query.
         `,
       ],
       [
         'user',
         `
-        Latitude: {latitude}
-        Longitude: {longitude}
         Fallback radius: {radius} meters
         User query: {input}
         `,
@@ -198,8 +198,6 @@ export class MapQueriesService {
     try {
       const response = await this.assistantChain.invoke({
         input,
-        latitude,
-        longitude,
         radius,
       });
       this.logger.debug(
@@ -236,7 +234,12 @@ export class MapQueriesService {
     }
 
     const duration = Date.now() - start;
-    const llmResponse = content.trim();
+    const llmResponse = this.normalizeOverpassQuery(
+      content,
+      latitude,
+      longitude,
+      radius,
+    );
     this.logger.debug(
       `generateOverpassQuery completed in ${duration}ms status=${status} responseLength=${llmResponse.length}`,
     );
@@ -256,6 +259,91 @@ export class MapQueriesService {
     };
   }
 
+  /**
+   * Strips code fences/newlines and rewrites every `(around:R,...)` clause with
+   * the trusted coordinates, so a mangled or hallucinated lat/lon from the LLM
+   * can never reach Overpass.
+   */
+  private normalizeOverpassQuery(
+    raw: string,
+    latitude: number,
+    longitude: number,
+    fallbackRadius: number,
+  ): string {
+    const query = raw
+      .replace(/```[a-z]*/gi, '')
+      .replace(/\s*\n\s*/g, '')
+      .trim();
+    return query.replace(
+      /\(\s*around\s*:\s*([^,)]*)\s*,[^)]*\)/gi,
+      (_match, r: string) => {
+        const parsed = Number(r.trim());
+        const rad =
+          Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackRadius;
+        return `(around:${rad},${latitude},${longitude})`;
+      },
+    );
+  }
+
+  private static readonly OVERPASS_ENDPOINTS = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.openstreetmap.fr/api/interpreter',
+  ];
+
+  /**
+   * GET an Overpass query, retrying transient failures (429/502/503/504,
+   * network errors) with backoff and alternating between mirrors.
+   */
+  private async overpassFetch(
+    query: string,
+    maxAttempts = 4,
+  ): Promise<Response> {
+    const endpoints = MapQueriesService.OVERPASS_ENDPOINTS;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const base = endpoints[attempt % endpoints.length];
+      try {
+        const response = await fetch(
+          `${base}?data=${encodeURIComponent(query)}`,
+          {
+            method: 'GET',
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': 'grono-map-api/1.0',
+            },
+          },
+        );
+        // Overpass reports runtime errors (timeout, overload, broken mirror)
+        // as HTTP 200 with an HTML/XML body, so a non-JSON 200 is a failure too.
+        const nonJsonOk =
+          response.ok &&
+          !(response.headers.get('content-type') ?? '').includes('json');
+        if (![429, 502, 503, 504].includes(response.status) && !nonJsonOk) {
+          return response;
+        }
+        lastError = new Error(
+          `Overpass ${response.status}${nonJsonOk ? ' (non-JSON body)' : ''} from ${base}`,
+        );
+        this.logger.warn(
+          `${(lastError as Error).message} (attempt ${attempt + 1}/${maxAttempts})`,
+        );
+        if (attempt === maxAttempts - 1) {
+          if (nonJsonOk) throw lastError;
+          return response;
+        }
+      } catch (error) {
+        lastError = error;
+        this.logger.warn(
+          `Overpass request to ${base} failed (attempt ${attempt + 1}/${maxAttempts}): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('Overpass request failed');
+  }
+
   async fetchOverpassData(
     overpassQuery: string,
   ): Promise<OverpassApiMapResponse> {
@@ -269,12 +357,7 @@ export class MapQueriesService {
       `fetchOverpassData query length=${overpassQuery.length}, url length=${url.length}`,
     );
     try {
-      const response = await fetch(url, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-        },
-      });
+      const response = await this.overpassFetch(overpassQuery);
       this.logger.debug(
         `fetchOverpassData response status=${response.status} ok=${response.ok}`,
       );
@@ -328,15 +411,7 @@ export class MapQueriesService {
   ): Promise<OsmElement> {
     this.logger.debug(`fetchOsmElement type=${type} id=${id}`);
     const query = `[out:json];${type}(${id});out;`;
-    const url =
-      'https://overpass-api.de/api/interpreter?data=' +
-      encodeURIComponent(query);
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-      },
-    });
+    const response = await this.overpassFetch(query);
     if (!response.ok) {
       this.logger.warn(
         `fetchOsmElement ${type}/${id} response not ok: ${response.status}`,
@@ -444,6 +519,7 @@ export class MapQueriesService {
             method: 'GET',
             headers: {
               Accept: 'application/json',
+              'User-Agent': 'grono-map-api/1.0',
             },
           });
 
@@ -518,6 +594,7 @@ export class MapQueriesService {
             method: 'GET',
             headers: {
               Accept: 'application/json',
+              'User-Agent': 'grono-map-api/1.0',
             },
           });
 
